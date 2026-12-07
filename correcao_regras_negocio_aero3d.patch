@@ -1,0 +1,149 @@
+diff --git a/sistema_passagens_rust/src/db.rs b/sistema_passagens_rust/src/db.rs
+index 5caece5..3e6d561 100644
+--- a/sistema_passagens_rust/src/db.rs
++++ b/sistema_passagens_rust/src/db.rs
+@@ -107,15 +107,17 @@ pub fn inicializar_banco() -> Result<Database, Box<dyn std::error::Error>> {
+ pub fn buscar_todos_voos(db: &Database) -> Result<Vec<Voo>, Box<dyn std::error::Error>> {
+     let read_txn = db.begin_read()?;
+     let table = read_txn.open_table(TABELA_VOOS)?;
+-    let mut lista = Vec::new();
++    let mut lista: Vec<Voo> = Vec::new();
+     for item in table.iter()? {
+         let (_, val) = item?;
+-        lista.push(serde_json::from_str(val.value())?);
++        let voo: Voo = serde_json::from_str(val.value())?;
++        if voo.ativo {
++            lista.push(voo);
++        }
+     }
+     lista.sort_by_key(|v| v.id);
+     Ok(lista)
+ }
+-
+ pub fn obter_voo(db: &Database, id: u32) -> Result<Option<Voo>, Box<dyn std::error::Error>> {
+     let read_txn = db.begin_read()?;
+     let table = read_txn.open_table(TABELA_VOOS)?;
+diff --git a/sistema_passagens_rust/src/main.rs b/sistema_passagens_rust/src/main.rs
+index 20d5173..3791581 100644
+--- a/sistema_passagens_rust/src/main.rs
++++ b/sistema_passagens_rust/src/main.rs
+@@ -60,7 +60,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+             // API REST: Listar voos
+             (Method::Get, "/api/voos") => {
+                 match db::buscar_todos_voos(&db) {
+-                    // BUG 1 (Manutenção): Retorna inclusive voos inativos (ativo == false) para o frontend
+                     Ok(voos) => responder_json(request, 200, serde_json::to_string(&voos).unwrap()),
+                     Err(e) => responder_json(request, 500, format!(r#"{{"erro":"{}"}}"#, e)),
+                 }
+@@ -82,7 +81,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+                     }
+                 };
+ 
+-                // BUG 2 (Manutenção): Não valida se nome_passageiro ou documento estão vazios/curtos
++                let nome = payload.nome_passageiro.trim();
++                let documento = payload.documento.trim();
++
++                if nome.is_empty() || nome.len() < 3 {
++                    responder_json(request, 400, r#"{"erro":"Nome do passageiro inválido"}"#.into());
++                    continue;
++                }
++                if documento.is_empty() || documento.len() < 5 {
++                    responder_json(request, 400, r#"{"erro":"Documento inválido"}"#.into());
++                    continue;
++                }
++
+                 let mut voo = match db::obter_voo(&db, payload.voo_id) {
+                     Ok(Some(v)) => v,
+                     _ => {
+@@ -91,25 +101,34 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+                     }
+                 };
+ 
+-                // BUG 3 (Manutenção): Permite vender quando assentos_disponiveis == 0 (< 0 em vez de <= 0)
+-                if voo.assentos_disponiveis < 0 {
+-                    responder_json(request, 409, r#"{"erro":"Voo lotado"}"#.into());
+-                    continue;
+-                }
+-
+-                let localizador = gerar_localizador();
+-                let reserva = Reserva {
+-                    codigo_localizador: localizador.clone(),
+-                    nome_passageiro: payload.nome_passageiro,
+-                    documento: payload.documento,
+-                    voo_id: voo.id,
+-                };
+-
+-                voo.assentos_disponiveis -= 1;
+-                let _ = db::salvar_voo(&db, &voo);
+-                let _ = db::salvar_reserva(&db, &reserva);
+-
+-                responder_json(request, 201, serde_json::to_string(&reserva).unwrap());
++                if !voo.ativo {
++                 responder_json(request, 409, r#"{"erro":"Voo inativo"}"#.into());
++                 continue;
++             }
++             if voo.assentos_disponiveis <= 0 {
++                 responder_json(request, 409, r#"{"erro":"Voo lotado"}"#.into());
++                 continue;
++             }
++
++             let localizador = gerar_localizador();
++             let reserva = Reserva {
++                 codigo_localizador: localizador.clone(),
++                 nome_passageiro: nome.to_string(),
++                 documento: documento.to_string(),
++                 voo_id: voo.id,
++             };
++
++             voo.assentos_disponiveis -= 1;
++             if let Err(e) = db::salvar_voo(&db, &voo) {
++                 responder_json(request, 500, format!(r#"{{"erro":"Falha ao atualizar assentos: {}"}}"#, e));
++                 continue;
++             }
++             if let Err(e) = db::salvar_reserva(&db, &reserva) {
++                 responder_json(request, 500, format!(r#"{{"erro":"Falha ao salvar reserva: {}"}}"#, e));
++                 continue;
++             }
++
++             responder_json(request, 201, serde_json::to_string(&reserva).unwrap());
+             }
+ 
+             // API REST: Listar reservas
+@@ -142,3 +161,36 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
+ 
+     Ok(())
+ }
++
++fn passageiro_valido(nome: &str, documento: &str) -> bool {
++    let nome = nome.trim();
++    let documento = documento.trim();
++    !nome.is_empty() && nome.len() >= 3
++        && !documento.is_empty() && documento.len() >= 5
++}
++
++fn pode_vender(voo_ativo: bool, assentos: i32) -> bool {
++    voo_ativo && assentos > 0
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn valida_regras_passageiro() {
++        assert!(!passageiro_valido("", "12345"));      // nome vazio -> inválido
++        assert!(!passageiro_valido("   ", "12345"));   // nome só espaços -> inválido
++        assert!(!passageiro_valido("Maria", ""));      // documento vazio -> inválido
++        assert!(!passageiro_valido("Maria", "   "));   // documento só espaços -> inválido
++        assert!(passageiro_valido("Maria", "12345"));  // válido
++    }
++
++    #[test]
++    fn valida_regras_capacidade_e_status_voo() {
++        assert!(!pode_vender(true, 0));   // assentos zero -> lotado
++        assert!(!pode_vender(true, -1));  // assentos negativos -> lotado
++        assert!(pode_vender(true, 1));    // assentos positivos -> permitido
++        assert!(!pode_vender(false, 10)); // voo inativo -> bloqueado
++    }
++}
+\ No newline at end of file

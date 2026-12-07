@@ -107,15 +107,17 @@ pub fn inicializar_banco() -> Result<Database, Box<dyn std::error::Error>> {
 pub fn buscar_todos_voos(db: &Database) -> Result<Vec<Voo>, Box<dyn std::error::Error>> {
     let read_txn = db.begin_read()?;
     let table = read_txn.open_table(TABELA_VOOS)?;
-    let mut lista = Vec::new();
+    let mut lista: Vec<Voo> = Vec::new();
     for item in table.iter()? {
         let (_, val) = item?;
-        lista.push(serde_json::from_str(val.value())?);
+        let voo: Voo = serde_json::from_str(val.value())?;
+        if voo.ativo {
+            lista.push(voo);
+        }
     }
     lista.sort_by_key(|v| v.id);
     Ok(lista)
 }
-
 pub fn obter_voo(db: &Database, id: u32) -> Result<Option<Voo>, Box<dyn std::error::Error>> {
     let read_txn = db.begin_read()?;
     let table = read_txn.open_table(TABELA_VOOS)?;
